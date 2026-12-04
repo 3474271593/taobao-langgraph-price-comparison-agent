@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>基于 LangGraph 的淘宝商品智能比价 Agent · 对话工作台</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside id="sidebar">
+    <h2 class="sidebar-title" id="sidebar-title">会话列表</h2>
+    <button class="new" id="new-chat"><span aria-hidden="true">＋</span>新对话</button>
+    <nav id="chats" aria-labelledby="sidebar-title"></nav>
+    <footer><small>支持的任务</small>淘宝比价 &nbsp;/&nbsp; 网页问答</footer>
+  </aside>
+  <button id="overlay" aria-label="关闭会话列表" hidden></button>
+  <main>
+    <header><button id="toggle" aria-controls="sidebar" aria-expanded="false">会话</button><h1>基于 LangGraph 的淘宝商品智能比价 Agent</h1></header>
+    <section class="viewport" id="viewport" aria-label="对话内容" tabindex="0">
+      <div class="column" id="messages"></div>
+    </section>
+    <div class="dock"><form class="column" id="composer">
+      <textarea id="prompt" rows="1" maxlength="4000" aria-label="输入问题" placeholder="继续追问，或粘贴网页链接…"></textarea>
+      <button type="submit" id="send" aria-label="发送问题"><span aria-hidden="true">↑</span></button>
+    </form></div>
+    <div class="sr" id="announce" role="status" aria-live="polite"></div>
+  </main>
+</body>
+</html>

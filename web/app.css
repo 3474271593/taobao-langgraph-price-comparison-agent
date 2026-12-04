@@ -1,0 +1,80 @@
+:root {
+  color-scheme: light;
+  --paper: #faf9f6; --rail: #f1f3ed; --ink: #1d302b; --green: #225f50;
+  --quiet: #52675f; --line: #cdd8cf; --tint: #e7f0e9; --selected: #dfebe1;
+  font: 16px/1.55 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  color: var(--ink); background: var(--paper);
+}
+* { box-sizing: border-box; }
+body { margin: 0; display: flex; height: 100vh; height: 100dvh; }
+button, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:focus-visible, a:focus-visible, section:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
+[hidden] { display: none !important; }
+aside { width: clamp(208px,17.5vw,260px); flex: none; display: flex; flex-direction: column; background: var(--rail); border-right: 1px solid var(--line); padding: 32px 17px; }
+.sidebar-title { margin: 0 15px; color: var(--green); font-size: 16px; font-weight: 700; }
+.new { display: flex; align-items: center; gap: 14px; padding: 8px 18px; margin: 20px 10px 24px; min-height: 46px; background: white; color: var(--green); border: 1px solid var(--line); border-radius: 8px; font-weight: 700; }
+.new:hover, nav button:hover { background: var(--tint); }
+footer small { color: var(--quiet); font-size: 14px; }
+nav { flex: 1; min-height: 0; overflow-y: auto; }
+nav button { display: block; position: relative; width: 100%; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border: 0; background: transparent; padding: 12px 16px; border-radius: 7px; margin-bottom: 4px; }
+nav button[aria-current=true] { color: var(--green); background: var(--selected); font-weight: 700; }
+nav button[aria-current=true]::before { content: ""; position: absolute; left: 0; top: 26%; height: 48%; width: 3px; background: var(--green); }
+footer { display: grid; gap: 6px; margin: 22px 15px 8px; font-size: 15px; }
+main { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+header { min-height: clamp(62px,9.4vh,89px); border-bottom: 1px solid var(--line); padding: 0 3.2vw; display: flex; align-items: center; gap: 18px; }
+h1 { font-size: 20px; margin: 0; }
+#toggle { display: none; }
+.viewport { min-height: 0; overflow: auto; flex: 1; scrollbar-width: thin; }
+.column { width: min(80%,946px); margin-inline: auto; }
+#messages { padding-top: clamp(28px,5.75vh,55px); padding-bottom: 12px; }
+.turn + .turn { margin-top: 44px; }
+.bubble { width: fit-content; max-width: 90%; margin: 0 0 clamp(24px,4.5vh,42px) auto; border-radius: 16px; background: var(--tint); font-size: 19px; padding: 17px 26px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent { display: flex; align-items: center; gap: 11px; font-weight: 700; font-size: 16px; color: var(--green); }
+.agent::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--green); }
+h2 { font-size: clamp(29px,2.8vw,41px); letter-spacing: -.035em; line-height: 1.3; margin: 17px 0; }
+.summary { font-size: 20px; color: var(--quiet); margin: 14px 0 clamp(18px,3.5vh,34px); }
+.product-head, .product { display: flex; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid var(--line); }
+.product-head { color: var(--quiet); font-size: 15px; padding: 3px 4% 12px 0; }
+.product { padding: clamp(9px,1.55vh,15px) 3.2% clamp(9px,1.55vh,15px) 0; min-height: clamp(65px,9.35vh,88px); }
+.product strong { display: block; font-size: 21px; overflow-wrap: anywhere; }
+.spec { font-size: 15px; color: var(--quiet); margin-top: 3px; }
+.price { flex: none; font: 300 29px/1.3 "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; }
+.lowest, a { color: var(--green); }
+.dock { padding: clamp(12px,2.8vh,27px) 0 clamp(18px,6.8vh,64px); }
+form { display: flex; align-items: center; gap: 16px; padding: 12px 20px 12px 24px; min-height: 74px; border: 1px solid var(--line); border-radius: 13px; background: white; }
+form:focus-within { border-color: var(--green); outline: 1px solid var(--green); }
+textarea { flex: 1; resize: none; min-width: 0; border: 0; outline: 0; max-height: 130px; font-size: 18px; background: transparent; }
+textarea::placeholder { color: var(--quiet); }
+#send { width: 44px; height: 44px; padding: 0; border: 0; background: var(--green); color: white; border-radius: 10px; flex: none; font: 700 26px/1 "Segoe UI", sans-serif; }
+#send:hover { filter: brightness(.92); }
+#send:disabled { opacity: .5; cursor: wait; }
+.empty { padding-block: min(17vh,160px); }
+.empty p, .notice { color: var(--quiet); }
+.report { font-size: 17px; overflow-wrap: anywhere; overflow-x: auto; }
+.report h1, .report h2 { font-size: 23px; margin: 16px 0; }
+.report table { border-collapse: collapse; font-size: 15px; }
+.report th, .report td { padding: 7px 12px; border: 1px solid var(--line); }
+.report pre { white-space: pre-wrap; }
+details { margin-top: 16px; } summary { cursor: pointer; color: var(--green); }
+.retry { background: white; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; }
+.recovery { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.recovery .retry:first-child { background: var(--green); color: white; border-color: var(--green); }
+.retry:disabled { opacity: .55; cursor: wait; }
+.sr { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
+@media (max-width: 850px) { .column { width: calc(100% - 48px); } }
+@media (max-width: 680px) {
+  aside { position: fixed; inset: 0 auto 0 0; z-index: 3; display: none; width: min(280px,85vw); }
+  aside.open { display: flex; }
+  #overlay { position: fixed; inset: 0; z-index: 2; border: 0; background: rgb(29 48 43 / 25%); }
+  #toggle { display: block; flex: none; border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; background: transparent; color: var(--green); }
+  header { padding-inline: 18px; }
+  header h1 { font-size: 16px; line-height: 1.4; }
+  .column { width: calc(100% - 36px); }
+  .bubble { max-width: 94%; font-size: 16px; padding: 13px 16px; }
+  h2 { font-size: 27px; } .summary { font-size: 16px; }
+  .product strong { font-size: 17px; } .spec { font-size: 13px; } .price { font-size: 23px; }
+  .dock { padding: 10px 0 max(12px,env(safe-area-inset-bottom)); }
+  form { min-height: 62px; padding: 8px 10px 8px 14px; gap: 8px; }
+  textarea { font-size: 16px; }
+}

@@ -1,0 +1,23 @@
+# 项目元数据和运行依赖。
+[project]
+name = "taobao-langgraph-price-comparison-agent"
+version = "0.1.0"
+description = "基于 LangGraph 的淘宝商品智能比价 Agent"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "langgraph>=0.2",
+    "langchain-ollama>=0.2",
+    "langchain-core>=0.3",
+    "playwright>=1.40",
+    "python-dotenv>=1.0",
+    "pydantic>=2.0",
+    "rich>=13.0",
+    "markdown-it-py>=3",
+    "trafilatura>=1.6",
+    "httpx>=0.25",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+taobao-mcp = ["mcp>=1.27,<2", "playwright>=1.54,<2"]
