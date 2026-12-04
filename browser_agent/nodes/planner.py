@@ -2,12 +2,15 @@
 import json
 import re
 from typing import Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from pydantic import BaseModel, Field
 
 from browser_agent import siliconflow
-from browser_agent.browser.taobao_offers import TaobaoOffer, format_comparison
+from browser_agent.browser.taobao_mcp import is_previous_shop_question
+from browser_agent.browser.taobao_offers import (
+    TaobaoOffer, format_comparison, is_taobao_page, product_identity, taobao_search_url,
+)
 from browser_agent.state import BrowserState
 from browser_agent.prompts.templates import PLANNER_SYSTEM, PLANNER_USER
 
@@ -46,11 +49,23 @@ def previous_capacity_quote(state: BrowserState) -> str | None:
 
 
 async def planner_node(state: BrowserState) -> dict:
+    task = state["task"]
+    explicit_url = ""
+    # 用户显式提供的商品或搜索链接优先，避免模型改写商品 ID 或误判为闲聊。
+    for candidate in re.findall(r"""https?://[^\s<>"'，。；！？、）】]+""", task, re.I):
+        url = candidate.rstrip(").,;!?]")
+        if is_taobao_page(url):
+            explicit_url = urlsplit(url)._replace(scheme="https").geturl()
+            if item := product_identity(explicit_url):
+                return {"browser_url": item[1], "resolved_task": task,
+                        "task_type": "shopping", "status": "browsing"}
+            break
     if quote_answer := previous_capacity_quote(state):
         print("[planner] 使用本会话已确认规格的淘宝报价")
         return {"task_type": "conversation", "final_answer": quote_answer, "status": "done"}
+    if not explicit_url and is_previous_shop_question(task):
+        return {"resolved_task": task, "task_type": "shopping", "status": "browsing"}
     try:
-        task = state["task"]
         user_prompt = PLANNER_USER.format(task=task)
         if history := state.get("conversation"):
             user_prompt = f"Recent conversation (JSON):\n{json.dumps(history, ensure_ascii=False)}\n\n{user_prompt}"
@@ -60,27 +75,25 @@ async def planner_node(state: BrowserState) -> dict:
             schema=BrowserPlan.model_json_schema(),
         )
         plan = BrowserPlan.model_validate_json(content)
-        url = plan.url.strip()
+        url = explicit_url or plan.url.strip()
         goal = plan.goal
-        if plan.task_type == "conversation":
+        task_type = "shopping" if explicit_url else plan.task_type
+        if task_type == "conversation":
             url = ""
-        elif plan.task_type == "shopping":
-            parsed = urlsplit(url)
-            host = parsed.hostname or ""
-            taobao_host = host in {"taobao.com", "tmall.com"} or host.endswith((".taobao.com", ".tmall.com"))
-            if not (parsed.scheme == "https" and taobao_host and url in task):
-                keywords = plan.keywords.strip()
-                url = f"https://s.taobao.com/search?q={quote(keywords, safe='')}" if keywords else ""
-                goal = "Wait for relevant Taobao search results with visible product names and prices, then signal done."
+        elif task_type == "shopping":
+            keywords = (parse_qs(urlsplit(explicit_url).query).get("q", [""])[0].strip()
+                        if explicit_url else plan.keywords.strip())
+            url = taobao_search_url(keywords) if keywords else ""
+            goal = "Read relevant Taobao search results with visible product names and prices."
         print(f"[planner] url       : {url}")
         print(f"[planner] goal      : {goal}")
-        print(f"[planner] task_type : {plan.task_type}")
+        print(f"[planner] task_type : {task_type}")
         # 将网址、目标和任务类型交给浏览器节点。
         return {
             "browser_url": url,
             "resolved_task": plan.resolved_task.strip() or task,
             "browser_goal": goal,
-            "task_type": plan.task_type,
+            "task_type": task_type,
             "min_price": plan.min_price,
             "max_price": plan.max_price,
             "max_price_inclusive": plan.max_price_inclusive,

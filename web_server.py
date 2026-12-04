@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,10 +34,27 @@ class Recovery(BaseModel):
     action: Literal["reopen", "continue", "cancel"]
 
 
+class LocalWebServer(ThreadingHTTPServer):
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            # Windows 的 SO_REUSEADDR 可让两个实例同时接收同一端口的请求。
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def make_handler(agent, loop, port):
     busy = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
+        def log_request(self, code="-", size="-"):
+            prefix = "/api/chat/status/"
+            if self.path.startswith(prefix):
+                self.log_message('"%s %s{conversation_id} %s" %s %s',
+                                 self.command, prefix, self.request_version, code, size)
+            else:
+                super().log_request(code, size)
+
         def reply(self, status, body, content_type="application/json; charset=utf-8"):
             if not isinstance(body, bytes):
                 body = json.dumps(body, ensure_ascii=False).encode()
@@ -101,13 +119,13 @@ def make_handler(agent, loop, port):
     return Handler
 
 
-def serve(port=4173, *, use_taobao_mcp=False):
-    cascade = BrowserCascade(reuse_taobao_session=True)
-    client = ShoppingMcpClient.for_project(WEB.parent) if use_taobao_mcp else None
+def serve(port=4173):
+    cascade = BrowserCascade()
+    client = ShoppingMcpClient.for_project(WEB.parent)
     agent = WebAgent(cascade, client)
     with asyncio.Runner() as runner:
         loop = runner.get_loop()
-        with ThreadingHTTPServer(("127.0.0.1", port), make_handler(agent, loop, port)) as server:
+        with LocalWebServer(("127.0.0.1", port), make_handler(agent, loop, port)) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             print(f"{APP_NAME} · http://127.0.0.1:{port}/", flush=True)
@@ -117,6 +135,4 @@ def serve(port=4173, *, use_taobao_mcp=False):
                 pass
             finally:
                 server.shutdown()
-                if client is not None:
-                    runner.run(client.close())
-                runner.run(cascade.close())
+                runner.run(client.close())

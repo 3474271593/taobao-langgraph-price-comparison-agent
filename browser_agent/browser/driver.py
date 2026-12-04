@@ -11,8 +11,8 @@ from typing import Optional
 
 from playwright.async_api import Page
 
-from .llm_client import LLMClient, LLMResult
-from .dom import Element, PageSnapshot, enumerate_interactives
+from .llm_client import LLMClient
+from .dom import PageSnapshot, enumerate_interactives
 from .highlight import annotate, to_data_url
 
 
@@ -102,8 +102,6 @@ SYSTEM_PROMPT_A11Y = (
     "Be terse in `thinking` — one or two sentences."
 )
 
-SYSTEM_PROMPT = SYSTEM_PROMPT_VISION  # 兼容外部对旧常量名的引用
-
 
 # 定义公用的每轮记录、驱动设置和最终结果。
 @dataclass
@@ -130,7 +128,6 @@ class DriverConfig:
     pause_between_steps: float = 0.5
     provider: Optional[str] = None
     model: Optional[str] = None
-    read_only: bool = False
 
 
 @dataclass
@@ -247,9 +244,6 @@ class BaseDriver:
         done_seen, success_seen, done_note = False, False, ""
         # 依序执行动作。遇到结束指令或动作错误就结束本轮。
         for a in actions:
-            if self.config.read_only and a.get("type") not in {"wait", "done"}:
-                outcomes.append("error: this browser session allows only wait and done")
-                break
             if a.get("type") == "done":
                 done_seen = True
                 success_seen = bool(a.get("success", False))

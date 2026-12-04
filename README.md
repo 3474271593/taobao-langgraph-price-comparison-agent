@@ -1,39 +1,29 @@
 # 基于 LangGraph 的淘宝商品智能比价 Agent
 
-个人开发项目 · `Taobao-langgraph-price-comparison-agent`
+用自然语言指定商品、型号、规格和预算，在本地 Web 工作台或终端查看淘宝报价。报价来自本次淘宝 H5 查询，可能随账号、地区、库存和活动变化。多轮对话可复用最近四轮上下文，也可以提供普通网页链接进行问答。
 
-用自然语言指定淘宝商品、型号、容量或预算，在本地对话工作台及终端里查看可核对的页面报价。第二轮可以继续问最低价、对应规格或店铺。项目也支持提供网页链接后围绕页面正文提问。
-
-## 功能
-
-- **淘宝查价与比对**：Playwright 读取搜索结果中的商品、规格和价格，按预算过滤并按需排序。结构化报价按商品规格和价格口径分组，报告可包含原商品链接、已确认的店铺和采集时间。价格是当次页面的展示值，可能随账号、地区、库存和促销变化。
-- **多轮对话**：Agent 每次最多参考本会话最近四轮回答。对已确认报价的部分追问可以复用已有结果，更新价格的问题可以重新搜索。
-- **本地浏览器与人工验证**：淘宝使用独立的持久化浏览器配置。登录、验证码和安全验证由用户在淘宝窗口中完成。工作台在 MCP 模式下提供重新打开窗口、继续和取消查询的操作。
-- **双浏览器后端**：默认直接使用 Playwright。可选接入外置 JD-Taobao-MCP，由本项目负责搜索参数、报价整理及后续对话。兼容的 MCP 服务可提供商品卡截图，再由本机 Ollama `llava:7b` 辅助补齐缺失的店铺名。
-- **网页问答**：先尝试 HTTP 获取正文，必要时回退到 Playwright，用 DOM 信息或带标号的截图辅助导航，再根据页面内容生成答案。
-
-## 架构与工作流
+## 工作流
 
 ```mermaid
 flowchart LR
-    Entry["终端 / 本地 Web"] --> P["planner · 识别任务与预算"]
-    P -->|参考历史回答| A["answer · 网页问答或追问"]
-    P -->|需要网页证据| B["browser_skill · Playwright / MCP"]
-    P -->|可直接返回| E["输出"]
-    B -->|网页问答| A
-    B -->|商品搜索| X["extractor · 结构化商品"]
-    B -->|受阻或 MCP 指定商品详情| R["responder · 汇总"]
-    X --> C["comparator · 报价比对"]
-    C --> R
-    A --> E
-    R --> E
+    Entry["CLI 或 Web"] --> P["Planner"]
+    P -->|历史报价或直接回答| A["Answer 或已有报价"]
+    P --> B["Browser Skill"]
+    B -->|淘宝| M["JD-Taobao-MCP stdio"]
+    M --> H["淘宝 H5"]
+    H --> X["Extractor"]
+    X --> C["Comparator"]
+    C --> R["Responder"]
+    B -->|普通网页| W["HTTP、A11y、视觉取页"]
+    W --> A
+    H -->|指定商品详情或受阻| R
 ```
 
-[工作流](browser_agent/graph.py) 由 LangGraph `StateGraph` 编排。[BrowserState](browser_agent/state.py) 在节点间传递任务、网页信息、报价、历史和最终答案。节点返回状态增量，路由根据规划结果、取页状态和任务类别选择下一步。文本规划和网页问答使用 SiliconFlow。结构化淘宝报价优先由 Python 处理，正文商品提取和比较可使用文本模型。CLI 按节点显示执行进度，Web 在本机服务进程中管理会话。
+[LangGraph](browser_agent/graph.py) 负责任务分流。[MCP 后端](browser_agent/browser/taobao_mcp.py) 核验实际 H5 落地页和搜索关键词。报价按商品规格及价格口径分组，支持预算过滤、升降序和并列最低价。商品参考链接保留商品 ID 及 SKU，Agent 需要打开详情时使用淘宝 H5。商品卡截图可通过本机 Ollama `llava:7b` 识别可见的店铺名称。
 
-## 安装与运行
+## 安装与配置
 
-需要 Python 3.11+、[uv](https://docs.astral.sh/uv/) 和可调用文本模型的 SiliconFlow 账号。以下 PowerShell 命令在包含 `main.py` 的目录执行。
+需要 Python 3.11+、[uv](https://docs.astral.sh/uv/)、可用的 SiliconFlow 文本模型和独立的 [JD-Taobao-MCP](https://github.com/HaonanYu123/JD-Taobao-MCP) 服务。以下 PowerShell 命令在本项目根目录执行。
 
 ```powershell
 uv sync
@@ -41,84 +31,44 @@ uv run playwright install chromium
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-在新建的 `.env` 中配置以下字段。已有 `.env` 时直接编辑现有文件。
+在本地 `.env` 填写 `SILICONFLOW_API_KEY` 和账号可用的 `SILICONFLOW_MODEL`。默认地址为 `https://api.siliconflow.cn/v1`。将配套 MCP 源码放在项目同级的 `JD-Taobao-MCP-source-63a4e14` 目录，或者在 `.env` 指定 `TAOBAO_MCP_SERVER` 指向实际的 `server.py`。MCP 可共用 Agent 的 Python 环境。使用独立环境时设置 `TAOBAO_MCP_PYTHON` 指向安装了 MCP、Playwright、python-dotenv 的解释器。相对路径以 Agent 根目录为准。
 
-| 配置                     | 用途                                             |
-| ------------------------ | ------------------------------------------------ |
-| `SILICONFLOW_API_KEY`  | 填入自己的 API Key，模板留空                     |
-| `SILICONFLOW_MODEL`    | 填入账号可用的完整文本模型 ID                    |
-| `SILICONFLOW_BASE_URL` | 客户端要求使用 `https://api.siliconflow.cn/v1` |
+当前工作区的同级服务源码已经包含 H5 补丁。其他环境可以按下面的命令把本项目的[配套补丁](patches/jd-taobao-mcp-h5.patch)应用到同一基线源码。
 
-如需本机视觉辅助，安装 [Ollama](https://ollama.com/)，运行 `ollama pull llava:7b` 后启动服务。桌面版已运行时可直接使用，其他环境可启动 `ollama serve`。
+```powershell
+$mcpPatch = (Resolve-Path 'patches/jd-taobao-mcp-h5.patch').Path
+Push-Location '..\JD-Taobao-MCP-source-63a4e14'
+try {
+    git apply --check $mcpPatch
+    if ($LASTEXITCODE -eq 0) { git apply $mcpPatch }
+} finally { Pop-Location }
+```
 
-### 启动工作台
+Agent 启动外置服务时固定传入 `TAOBAO_SEARCH_MODE=mobile`、`TAOBAO_H5_ONLY=true` 和只读配置。入口在桌面 Chrome 或其他 Chromium 浏览器里承载淘宝 H5，淘宝认证可按平台流程合法重定向。登录、验证码和安全验证在淘宝窗口里手动完成。共享的外置服务按启动环境启用该项目的 H5 约束。
+
+## 启动
 
 ```powershell
 uv run python main.py --web
-```
-
-打开 [本地对话工作台](http://127.0.0.1:4173/)。首次打开显示标有「示例」的演示报价。提交问题后开始查询。Enter 发送，Shift+Enter 换行。浏览器在当前标签页用 `sessionStorage` 保存展示记录。同一标签页刷新可以找回记录。停止服务会清除内存中的 Agent 上下文和待恢复任务。
-
-### 启动终端
-
-```powershell
+uv run python main.py
 uv run python main.py --chat
 uv run python main.py "淘宝找 500 元以内的无线耳机，按价格从低到高比较"
 ```
 
-`--chat` 直接进入对话，首次淘宝任务再检查登录。直接运行 `uv run python main.py` 时先打开淘宝登录检查，确认登录后进入对话。传入完整问题只运行一轮。输入 `exit` 或按 Ctrl+C 结束。若淘宝提示登录或验证，在当前浏览器窗口手动完成。
+- Web 工作台地址为 `http://127.0.0.1:4173/`。首次淘宝任务检查登录，遇到登录或验证时可使用「重新打开窗口」「检查并继续」「取消」。每个会话独立维护历史报价和待恢复任务。
+- 无参数 CLI 先检查淘宝登录，`--chat` 直接打开终端对话。终端可输入 `/resume` 继续、`/reopen` 重开窗口或 `/cancel` 取消本轮。使用 `exit` 或 Ctrl+C 结束。单次查询在需要人工处理时也支持上述命令。
+- 旧命令中的 `--taobao-mcp` 和 `--extra taobao-mcp` 仍可使用。Web 和终端共用本地浏览器资料目录，同一时间启动一个入口可避免争用 Chromium 资料锁。
+- 默认端口被占用时，可运行 `uv run python -c "from web_server import serve; serve(port=4174)"`，再访问 `http://127.0.0.1:4174/`。
 
-### 接入可选的 JD-Taobao-MCP
-
-另行安装兼容的 [JD-Taobao-MCP](https://github.com/HaonanYu123/JD-Taobao-MCP) 服务及其依赖。把以下两个示意路径改为本机实际位置。若 MCP 与 Agent 共用 Python 环境，可省略 `TAOBAO_MCP_PYTHON`。未配置服务路径时，程序会尝试使用项目同级目录中已有的 `JD-Taobao-MCP-source-63a4e14/server.py`。
-
-```powershell
-uv sync --extra taobao-mcp
-uv run --extra taobao-mcp playwright install chromium
-$env:TAOBAO_MCP_SERVER = (Resolve-Path '..\JD-Taobao-MCP\server.py').Path
-$env:TAOBAO_MCP_PYTHON = (Resolve-Path '..\JD-Taobao-MCP\.venv\Scripts\python.exe').Path
-uv run --extra taobao-mcp python main.py --web --taobao-mcp
-```
-
-为避免两个入口争用同一浏览器会话，停止工作台后再使用 `uv run --extra taobao-mcp python main.py --taobao-mcp` 启动终端模式。Web 遇到登录或验证时，在淘宝窗口完成后点击「检查并继续」。终端模式可输入 `/resume`。支持移动端和电脑端搜索的服务可用 `TAOBAO_SEARCH_MODE` 设为 `mobile` 或 `pc`。截图店铺回填要求服务返回 `shop_card_capture` 并提供 `capture_taobao_shop_cards` 工具，同时需要本机 Ollama。外置服务版本会影响报价字段和截图能力。
-
-## 使用示例
-
-1. 「请在淘宝查询 iPhone 17 256GB，按价格从低到高整理。」
-2. 「刚才最低价是哪家店？价格口径是什么？」
-3. 「阅读 https://www.python.org/about/，概括 Python 的主要用途。」
-
-## 项目结构
-
-```text
-main.py                        CLI 入口与节点进度
-web_server.py                   本地 HTTP 工作台与会话接口
-web_agent.py                    Web 会话、暂停和恢复
-web/                            HTML、CSS、JavaScript
-browser_agent/
-  graph.py, state.py             LangGraph 编排与共享状态
-  siliconflow.py                 文本模型客户端
-  browser/                       浏览器级联、报价采集、MCP 客户端
-  nodes/                         规划、取页、提取、比对和作答节点
-  prompts/                       模型提示词模板
-.env.example                     公开配置模板
-pyproject.toml                   项目元数据与依赖
-test_*.py                        单元测试与本地集成测试
-```
-
-## 离线验证
+## 验证
 
 ```powershell
-uv run --extra taobao-mcp python -m unittest discover -v
+uv run python -m compileall -q browser_agent main.py web_agent.py web_server.py
+node --check web/app.js
 ```
-
-默认离线测试使用 Mock 和本地夹具。部分 MCP 浏览器测试需要已安装的 Chrome 和上述工作区同级 MCP 源码，环境不齐时会跳过缺少源码的用例。单独运行 `uv run python test_siliconflow_api.py` 会对 SiliconFlow 发起一次真实请求。
 
 ## 运行数据
 
-本地密钥放在 `.env`，浏览器登录数据保存在 `.browser-profile/`。应用的 Web 服务只监听本机回环地址。LangGraph 没有配置持久化 Checkpointer。文本模型调用可能发送任务、历史或用于作答的网页文本。视觉处理使用本机 Ollama。测试输出、浏览器数据和本地配置由 `.gitignore` 排除。
+密钥保存在本地 `.env`，淘宝会话保存在 `.browser-profile/jd-taobao-mcp/`。Web 服务只监听本机回环地址。LangGraph 的会话状态保存在当前进程内，浏览器登录资料可跨进程复用。文本模型会收到任务、相关历史或用于作答的网页正文。商品卡店铺识别使用本机 Ollama。
 
-## MCP 与视觉模型
-
-- JD-Taobao-MCP 是独立的可选服务，按其项目的 MIT 许可证分发。[项目](https://github.com/HaonanYu123/JD-Taobao-MCP) · [许可证](https://github.com/HaonanYu123/JD-Taobao-MCP/blob/main/LICENSE)
-- 本项目通过 Ollama 调用 `llava:7b`。Ollama 的该标签列出 Apache License 2.0，项目目录不包含模型权重。[模型及许可信息](https://ollama.com/library/llava:7b)
+JD-Taobao-MCP 是外置 MIT 项目，配套补丁保留[许可声明](patches/JD-Taobao-MCP.LICENSE)。本机可选的 `llava:7b` 模型及许可详见[Ollama 模型页面](https://ollama.com/library/llava:7b)。

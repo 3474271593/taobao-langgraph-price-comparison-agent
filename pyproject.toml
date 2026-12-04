@@ -9,7 +9,9 @@ dependencies = [
     "langgraph>=0.2",
     "langchain-ollama>=0.2",
     "langchain-core>=0.3",
-    "playwright>=1.40",
+    "playwright>=1.54,<2",
+    "mcp>=1.27,<2",
+    "anyio>=4",
     "python-dotenv>=1.0",
     "pydantic>=2.0",
     "rich>=13.0",
@@ -20,4 +22,5 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-taobao-mcp = ["mcp>=1.27,<2", "playwright>=1.54,<2"]
+# 兼容以前的 uv run --extra taobao-mcp 命令，MCP 已是常规依赖。
+taobao-mcp = []

@@ -2,7 +2,7 @@
 from langgraph.graph import StateGraph, END
 
 from browser_agent.browser.cascade import BrowserCascade
-from browser_agent.browser.taobao_mcp import TaobaoMcpBackend, is_previous_shop_question
+from browser_agent.browser.taobao_mcp import TaobaoMcpBackend
 from browser_agent.state import BrowserState
 from browser_agent.nodes.planner import planner_node
 from browser_agent.nodes.browser_skill import browser_skill_node
@@ -15,11 +15,9 @@ from browser_agent.nodes.responder import responder_node
 def route_after_browser(state: BrowserState) -> str:
     """取页受阻时汇报错误，购物任务进入商品提取，其余进入网页问答。"""
     path = state.get("browser_path", "")
-    task_type = state.get("task_type", "informational")
-
     if path in {"blocked", "taobao-mcp-detail"}:
         return "responder"
-    if path == "taobao-mcp" or task_type == "shopping":
+    if path == "taobao-mcp":
         return "extractor"
     return "answer"
 
@@ -37,12 +35,13 @@ def build_graph(cascade: BrowserCascade | None = None, *, taobao_mcp: TaobaoMcpB
     async def browse(state: BrowserState) -> dict:
         return await browser_skill_node(state, cascade=cascade, taobao_mcp=taobao_mcp)
 
-    def after_planner(state: BrowserState) -> str:
-        if state.get("status") != "done" and taobao_mcp is not None and is_previous_shop_question(state["task"]):
-            return "browser_skill"
-        return route_after_planner(state)
+    async def plan(state: BrowserState) -> dict:
+        # 恢复同一项操作时沿用原规划的关键词、预算和排序。
+        if state.get("status") == "browsing" and state.get("task_type"):
+            return {}
+        return await planner_node(state)
 
-    builder.add_node("planner",       planner_node)
+    builder.add_node("planner",       plan)
     builder.add_node("browser_skill", browse)
     builder.add_node("answer",        answer_node)
     builder.add_node("extractor",     extractor_node)
@@ -52,7 +51,7 @@ def build_graph(cascade: BrowserCascade | None = None, *, taobao_mcp: TaobaoMcpB
     # 需要网页证据时才调用浏览器，已有结果的解释可以直接回答。
     builder.set_entry_point("planner")
     builder.add_conditional_edges(
-        "planner", after_planner, {"answer": "answer", "browser_skill": "browser_skill", "done": END},
+        "planner", route_after_planner, {"answer": "answer", "browser_skill": "browser_skill", "done": END},
     )
 
     # 根据取页结果和任务类型选择下一节点。

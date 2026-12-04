@@ -1,21 +1,27 @@
 """取页节点。依次尝试可用的取页策略并写回页面正文和动作。"""
-from pathlib import Path
-from uuid import uuid4
-
 from browser_agent.state import BrowserState
 from browser_agent.browser.cascade import BrowserCascade
-from browser_agent.browser.taobao_mcp import TaobaoMcpBackend, is_previous_shop_question, is_taobao_page
+from browser_agent.browser.mcp_stdio import ShoppingMcpError
+from browser_agent.browser.taobao_mcp import TaobaoMcpBackend, is_previous_shop_question
+from browser_agent.browser.taobao_offers import is_taobao_page
 
 
 async def browser_skill_node(
     state: BrowserState, *, cascade: BrowserCascade | None = None,
     taobao_mcp: TaobaoMcpBackend | None = None,
 ) -> dict:
-    if taobao_mcp is not None and (
+    if (
         state.get("task_type") == "shopping" or is_previous_shop_question(state["task"])
         or is_taobao_page(state.get("browser_url", ""))
     ):
-        return await taobao_mcp.browse(state)
+        if taobao_mcp is None:
+            return {"browser_content": "淘宝查询需要 JD-Taobao-MCP，请检查服务配置。",
+                    "browser_path": "blocked", "browser_actions": [], "status": "done"}
+        try:
+            return await taobao_mcp.browse(state)
+        except ShoppingMcpError as exc:
+            return {"browser_content": str(exc), "browser_path": "blocked",
+                    "browser_actions": [], "status": "done"}
 
     # 读取规划产出的起始网址和操作目标。
     url = state.get("browser_url", "")
@@ -30,22 +36,14 @@ async def browser_skill_node(
             "status": "done",
         }
 
-    # 测试代码：保存本次运行的模型截图及加载超时截图。
-    project_dir = Path(__file__).resolve().parents[2]
-    screenshots_dir = project_dir / "test-results" / "browser-screenshots" / uuid4().hex
     if cascade is None:
         cascade = BrowserCascade()
-    cascade.artifacts_dir = str(screenshots_dir)
-    result = await cascade.run(
-        url, goal, min_price=state.get("min_price"), max_price=state.get("max_price"),
-        max_price_inclusive=state.get("max_price_inclusive", True),
-    )
+    result = await cascade.run(url, goal)
 
     # 正文用于后续处理，路径用于分流，动作记录用于查看执行过程。
     return {
         "browser_content": result.content,
         "browser_path": result.path,
         "browser_actions": result.actions,
-        **({"taobao_offers": result.taobao_offers} if result.taobao_offers is not None else {}),
         "status": "extracting" if result.success else "done",
     }

@@ -1,57 +1,32 @@
-"""从淘宝搜索报价及其对应的商品详情采集可核验的店铺信息。"""
+"""解析已取得的淘宝报价和店铺证据，按规格及价格口径比较。"""
 from dataclasses import dataclass
 import re
-from urllib.parse import parse_qs, urlsplit
-
-from playwright.async_api import Error as PlaywrightError, Page
+from urllib.parse import parse_qs, quote, urlsplit
 
 
-_ITEM_HOSTS = {"item.taobao.com", "detail.tmall.com"}
-_MOBILE_ITEM_PAGE = ("main.m.taobao.com", "/detail/index.html")
-_CARD_SELECTOR = (
-    'a[href*="item.taobao.com/item.htm"], a[href*="detail.tmall.com/item.htm"]'
-)
-# 店铺名应与商品卖家栏的进店入口相邻。导航、推荐、页脚中的店铺链接不参与归属判断。
-_DETAIL_SELLER_NAMES = r"""() => {
-    const excluded = 'nav, footer, [class*="site-nav" i], [class*="recommend" i], [class*="related" i], [class*="similar" i]';
-    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
-    const isShopLink = el => {
-        if (!el.href) return false;
-        let url;
-        try {
-            url = new URL(el.href, location.href);
-        } catch {
-            return false;
-        }
-        return url.protocol === 'https:' && (
-            /^shop\d+\.taobao\.com$/.test(url.hostname) ||
-            url.hostname.endsWith('.shop.taobao.com') ||
-            (url.hostname !== 'detail.tmall.com' && url.hostname.endsWith('.tmall.com') && /^\/(?:shop\/|index\.htm|$)/.test(url.pathname))
-        );
-    };
-    const selectors = '[class*="shopname" i], [class*="sellername" i], a[href*=".taobao.com"], a[href*=".tmall.com"]';
-    const labels = new Set();
-    for (const el of document.querySelectorAll(selectors)) {
-        if (!visible(el) || el.closest(excluded)) continue;
-        if (!/shopname|sellername/i.test(el.classList.value) && !isShopLink(el)) continue;
-        for (let panel = el.parentElement, depth = 0; panel && depth < 4; panel = panel.parentElement, depth++) {
-            const text = panel.innerText || '';
-            if (panel === document.body || text.length > 450) break;
-            const enterShop = /^(?:进店|进入店铺|进店逛逛)\s*[>〉›]?$/;
-            const entered = [...panel.querySelectorAll('a, button, [role="button"]')]
-                .some(control => visible(control) && enterShop.test((control.innerText || '').trim())) ||
-                text.split('\n').some(line => enterShop.test(line.trim()));
-            if (!entered) continue;
-            for (const name of (el.innerText || el.getAttribute('title') || '').split('\n')) {
-                const value = name.trim();
-                if (value.length >= 3 && value.length <= 80 && /[\p{L}]/u.test(value) &&
-                    !/进店|开店|客服|联系客服|关注|收藏/.test(value)) labels.add(value);
-            }
-            break;
-        }
-    }
-    return labels.size ? [...labels] : null;
-}"""
+H5_ITEM_PAGES = {
+    ("main.m.taobao.com", "/detail/index.html"),
+    ("new.m.taobao.com", "/detail.htm"),
+    ("item.m.taobao.com", "/item.htm"),
+}
+_ITEM_PAGES = H5_ITEM_PAGES | {("item.taobao.com", "/item.htm"), ("detail.tmall.com", "/item.htm")}
+
+
+def is_taobao_page(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and (
+        host in {"taobao.com", "tmall.com"} or host.endswith((".taobao.com", ".tmall.com"))
+    )
+
+
+def taobao_search_url(keyword: str) -> str:
+    return f"https://s.m.taobao.com/h5?q={quote(keyword, safe='')}"
+
+
 _PRICE = re.compile(r"[¥￥]\s*((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\s*\.\s*[0-9]{1,2})?)(?![\d.,])")
 _RANGE_END = re.compile(r"^\s*[-–—~～至]\s*[¥￥]?\s*\d")
 _NON_QUOTE_PREFIX = re.compile(r"(?:定金|订金|预约金|首付|月供|每期|每月|满减|满|已省|立减|优惠券|券额|运费)\s*[:：]?$")
@@ -74,12 +49,14 @@ class TaobaoOffer:
     shop_source: str | None = None
 
 
-def _product_url(url: str) -> tuple[str, str] | None:
-    parsed = urlsplit(url)
+def product_identity(url: str) -> tuple[str, str] | None:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
     query = parse_qs(parsed.query)
     ids = query.get("id", [])
-    supported_path = (parsed.netloc in _ITEM_HOSTS and parsed.path == "/item.htm"
-                      or (parsed.netloc, parsed.path) == _MOBILE_ITEM_PAGE)
+    supported_path = (parsed.netloc, parsed.path) in _ITEM_PAGES
     if (parsed.scheme != "https" or not supported_path
             or len(ids) != 1 or not re.fullmatch(r"[0-9]+", ids[0])):
         return None
@@ -88,26 +65,10 @@ def _product_url(url: str) -> tuple[str, str] | None:
     return ids[0], f"https://{parsed.netloc}{parsed.path}?id={ids[0]}{sku_arg}"
 
 
-async def read_search_cards(page: Page) -> list[dict]:
-    return await page.locator(_CARD_SELECTOR).evaluate_all(
-        """links => links.filter(link => link.getClientRects().length).map(link => {
-            const card = link.closest('[class*="doubleCardWrapper"], [class*="singleCardWrapper"]') || link;
-            const title = [...card.querySelectorAll('[class*="title" i]')]
-                .find(node => node.getClientRects().length && node.innerText?.trim());
-            return {
-                url: link.href,
-                lines: card.innerText.split('\\n').map(line => line.trim()).filter(Boolean),
-                title: title?.innerText?.trim() || '',
-                shortOffer: link.classList.value.includes('itemCard--')
-            };
-        }).slice(0, 80)"""
-    )
-
-
-def parse_cards(cards: list[dict], search_term: str) -> list[TaobaoOffer]:
+def parse_cards(cards: list[dict]) -> list[TaobaoOffer]:
     offers = {}
     for card in cards:
-        product = _product_url(card["url"])
+        product = product_identity(card["url"])
         text = "\n".join(card["lines"])
         prices = list(_PRICE.finditer(text))
         if not product or len(prices) != 1:
@@ -121,11 +82,9 @@ def parse_cards(cards: list[dict], search_term: str) -> list[TaobaoOffer]:
         if not 0 < price < float("inf"):
             continue
         product_id, url = product
-        short_offer = card.get("shortOffer")
-        title = " ".join(card["title"].split()) if not short_offer else ""
-        if not title and not short_offer:
+        name = " ".join(card["title"].split())
+        if not name:
             continue
-        name = title or (f"搜索词：{search_term}" if search_term else "页面未标明型号")
         capacities = {f"{number}{unit.upper()}" for number, unit in _CAPACITY.findall(text)}
         specs = next(iter(capacities)) if len(capacities) == 1 else "规格未确认"
         suffix = remainder.strip().split("\n")[0].strip()
@@ -147,46 +106,6 @@ def confirmed_shop(labels: list[str]) -> str | None:
         and re.search(r"[\u3400-\u9fffA-Za-z]", line)
     }
     return next(iter(names)) if len(names) == 1 else None
-
-
-async def _read_shop(tab: Page, url: str) -> str | None:
-    await tab.goto(url, wait_until="domcontentloaded", timeout=14000)
-    product = _product_url(url)
-    landing = _product_url(tab.url)
-    if not product or not landing or landing[0] != product[0]:
-        return None
-    try:
-        labels_handle = await tab.wait_for_function(_DETAIL_SELLER_NAMES, timeout=6500, polling=300)
-    except PlaywrightError:
-        return None
-    try:
-        labels = await labels_handle.json_value()
-    finally:
-        await labels_handle.dispose()
-    landing = _product_url(tab.url)
-    return confirmed_shop(labels) if landing and landing[0] == product[0] else None
-
-
-async def verify_shops(page: Page, offers: list[TaobaoOffer], *, limit: int = 5) -> None:
-    # 每个商品只访问一次，先查低价及并列项。所有详情共享搜索页的会话。
-    candidates = {}
-    for offer in sorted(offers, key=lambda offer: offer.price):
-        candidates.setdefault(offer.product_id, offer.detail_url or offer.url)
-    if not candidates:
-        return
-    shops = {}
-    tab = await page.context.new_page()
-    try:
-        for product_id, url in list(candidates.items())[:limit]:
-            try:
-                shops[product_id] = await _read_shop(tab, url)
-            except PlaywrightError:
-                if tab.is_closed():
-                    break
-    finally:
-        await tab.close()
-    for offer in offers:
-        offer.shop = shops.get(offer.product_id)
 
 
 _IPHONE_MODEL = re.compile(r"(?<![A-Za-z0-9])iPhone\s*(\d+)\s*(Pro\s*Max|Pro|Air|Max|Plus|e)?", re.I)

@@ -1,0 +1,236 @@
+--- a/jd_taobao_mcp/browser.py
++++ b/jd_taobao_mcp/browser.py
+@@ -4,6 +4,7 @@
+ from datetime import datetime
+ from pathlib import Path
+ from typing import Any
++from urllib.parse import urlencode, urlsplit
+ 
+ from playwright.async_api import (
+     BrowserContext,
+@@ -23,6 +24,11 @@
+     ensure_typing_allowed,
+     page_requires_user_verification,
+ )
++
++TAOBAO_H5_HOME = "https://h5.m.taobao.com/mlapp/mytaobao.html"
++TAOBAO_H5_LOGIN = "https://login.m.taobao.com/havanaone/login/login.htm?" + urlencode({
++    "bizEntrance": "taobao_h5", "bizName": "taobao", "redirectURL": TAOBAO_H5_HOME,
++})
+ 
+ 
+ class BrowserController:
+@@ -161,6 +167,8 @@
+             "jd": "https://passport.jd.com/new/login.aspx",
+             "taobao": "https://login.taobao.com/member/login.jhtml",
+         }.get(platform)
++        if platform == "taobao" and self.settings.taobao_h5_only:
++            url = TAOBAO_H5_LOGIN
+         if not url:
+             raise ValueError("platform 仅支持 jd 或 taobao")
+         result = await self.navigate(url)
+@@ -175,11 +183,16 @@
+             "jd": "https://www.jd.com/",
+             "taobao": "https://www.taobao.com/",
+         }.get(platform)
++        if platform == "taobao" and self.settings.taobao_h5_only:
++            home = TAOBAO_H5_HOME
+         if not home:
+             raise ValueError("platform 仅支持 jd 或 taobao")
+         async with self._lock:
+             page = await self._active_page_unlocked()
+-            if not page.url or platform not in page.url:
++            host = (urlsplit(page.url).hostname or "").rstrip(".")
++            on_taobao = host in {"taobao.com", "tmall.com"} or host.endswith((".taobao.com", ".tmall.com"))
++            on_platform = on_taobao if platform == "taobao" else platform in page.url
++            if not on_platform:
+                 try:
+                     await page.goto(home, wait_until="domcontentloaded")
+                 except PlaywrightTimeoutError:
+@@ -444,13 +457,16 @@
+ 
+     async def close(self) -> dict[str, Any]:
+         async with self._lock:
+-            if self._context is not None:
+-                await self._context.close()
+-            if self._playwright is not None:
+-                await self._playwright.stop()
++            context, playwright = self._context, self._playwright
+             self._context = None
+             self._playwright = None
+             self._page = None
++            try:
++                if context is not None:
++                    await context.close()
++            finally:
++                if playwright is not None:
++                    await playwright.stop()
+             return {"success": True, "message": "浏览器已关闭，登录状态仍保存在独立资料目录中。"}
+ 
+     async def _element_metadata(self, locator: Locator) -> ElementSafetyMetadata:
+--- a/jd_taobao_mcp/config.py
++++ b/jd_taobao_mcp/config.py
+@@ -46,6 +46,7 @@
+     max_search_results: int
+     allow_state_changing_actions: bool
+     proxy: str | None
++    taobao_h5_only: bool = False
+ 
+     @classmethod
+     def from_env(cls) -> "Settings":
+@@ -57,7 +58,8 @@
+         jd_executable_path = _env_path("JD_BROWSER_EXECUTABLE_PATH")
+         taobao_executable_path = _env_path("TAOBAO_BROWSER_EXECUTABLE_PATH")
+         taobao_search_mode = os.getenv("TAOBAO_SEARCH_MODE", "mobile").strip().lower()
+-        if taobao_search_mode not in {"mobile", "pc"}:
++        taobao_h5_only = _env_bool("TAOBAO_H5_ONLY", False)
++        if taobao_h5_only or taobao_search_mode not in {"mobile", "pc"}:
+             taobao_search_mode = "mobile"
+         proxy = os.getenv("PROXY", "").strip() or None
+         profile_dir = Path(
+@@ -96,4 +98,5 @@
+                 "ALLOW_STATE_CHANGING_ACTIONS", False
+             ),
+             proxy=proxy,
++            taobao_h5_only=taobao_h5_only,
+         )
+--- a/jd_taobao_mcp/safety.py
++++ b/jd_taobao_mcp/safety.py
+@@ -56,12 +56,6 @@
+     r"密码|验证码|短信码|动态码|安全码|支付密码|银行卡|身份证|CVV|CVC|OTP",
+     re.I,
+ )
+-
+-_VERIFICATION_RE = re.compile(
+-    r"滑块|安全验证|异常访问|访问过于频繁|请完成验证|请先验证|输入验证码|获取验证码|验证码错误|captcha|人机验证|拖动.*验证",
+-    re.I,
+-)
+-
+ 
+ _VERIFICATION_RE = re.compile(
+     r"滑块|安全验证|异常访问|访问过于频繁|请完成验证|请先验证|"
+--- a/jd_taobao_mcp/service.py
++++ b/jd_taobao_mcp/service.py
+@@ -14,6 +14,11 @@
+ 
+ 
+ _TAOBAO_SEARCH_PAGES = {("s.taobao.com", "/search"), ("s.m.taobao.com", "/h5")}
++_TAOBAO_H5_ITEMS = {
++    ("main.m.taobao.com", "/detail/index.html"),
++    ("new.m.taobao.com", "/detail.htm"),
++    ("item.m.taobao.com", "/item.htm"),
++}
+ _TAOBAO_EMPTY = re.compile(
+     r"^(?:抱歉[，,]?\s*)?(?:没有找到相关(?:商品|宝贝)|未找到相关(?:商品|宝贝)|"
+     r"暂无搜索结果|没有搜索结果|没有符合条件的商品)[。！!]?$", re.M
+@@ -126,6 +131,7 @@
+         self, page: Any, keyword: str, limit: int
+     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+         rounds = 3 if self.settings.taobao_search_mode == "mobile" else 1
++        allowed_pages = {("s.m.taobao.com", "/h5")} if self.settings.taobao_h5_only else _TAOBAO_SEARCH_PAGES
+         diagnostics = {"candidate_count": 0}
+         body = page.locator("body")
+         for step in range(rounds + 1):
+@@ -133,7 +139,7 @@
+             if page_requires_user_verification(body_text, page.url):
+                 return [], {**diagnostics, "search_status": "verification"}
+             current = urlparse(page.url)
+-            if (current.hostname, current.path) not in _TAOBAO_SEARCH_PAGES or current.scheme != "https":
++            if (current.hostname, current.path) not in allowed_pages or current.scheme != "https":
+                 return [], {**diagnostics, "search_status": "wrong_page"}
+             if (parse_qs(current.query).get("q") or [None])[0] != keyword:
+                 return [], {**diagnostics, "search_status": "wrong_page"}
+@@ -171,6 +177,10 @@
+ 
+     async def get_product_detail(self, url: str) -> dict[str, Any]:
+         platform = platform_from_url(url)
++        if platform == "taobao" and self.settings.taobao_h5_only:
++            requested = urlparse(url)
++            if requested.scheme != "https" or (requested.hostname, requested.path) not in _TAOBAO_H5_ITEMS:
++                raise ValueError("项目启用淘宝 H5 模式，商品详情需要 HTTPS 淘宝 H5 商品链接。")
+         browser = self._browser_for_platform(platform)
+         nav = await browser.navigate(url)
+         async with browser.lock:
+@@ -179,6 +189,14 @@
+             if await page.locator("body").count():
+                 body_text = await page.locator("body").inner_text(timeout=5_000)
+             requires_verification = page_requires_user_verification(body_text, page.url)
++            current = urlparse(page.url)
++            if (platform == "taobao" and self.settings.taobao_h5_only
++                    and (current.scheme != "https" or (current.hostname, current.path) not in _TAOBAO_H5_ITEMS)):
++                return {
++                    "success": False, "platform": platform, "url": page.url,
++                    "requires_user_verification": requires_verification,
++                    **_empty_detail_contract_fields("wrong_page", product_url=page.url),
++                }
+             if requires_verification and not _page_has_product_content(body_text):
+                 return {
+                     "success": False,
+@@ -382,7 +400,7 @@
+             return await browser.navigate(
+                 f"https://search.jd.com/Search?keyword={quote_plus(keyword)}"
+             )
+-        if self.settings.taobao_search_mode == "mobile":
++        if self.settings.taobao_h5_only or self.settings.taobao_search_mode == "mobile":
+             return await browser.navigate(
+                 f"https://s.m.taobao.com/h5?q={quote(keyword)}"
+             )
+--- a/server.py
++++ b/server.py
+@@ -2,6 +2,7 @@
+ 
+ import sys
+ import os
++from contextlib import asynccontextmanager
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -24,8 +25,26 @@
+ settings = Settings.from_env()
+ service = ShoppingBrowserService(settings)
+ 
++
++async def _close_browsers() -> dict[str, Any]:
++    try:
++        taobao = await service.taobao_browser.close()
++    finally:
++        jd = await service.jd_browser.close()
++    return {"jd": jd, "taobao": taobao}
++
++
++@asynccontextmanager
++async def browser_lifespan(_server):
++    try:
++        yield
++    finally:
++        await _close_browsers()
++
++
+ mcp = FastMCP(
+     "JD-Taobao-Browser",
++    lifespan=browser_lifespan,
+     instructions=(
+         "用于在用户本机可见浏览器中浏览京东、淘宝和天猫，并提取页面与商品数据。"
+         "必须让用户自己完成扫码、密码、验证码和安全验证。"
+@@ -42,7 +61,7 @@
+ @mcp.tool()
+ async def browser_start() -> dict[str, Any]:
+     """启动一个带独立持久化资料目录的可见 Chromium 浏览器。"""
+-    return await service.taobao_browser.start()
++    return {**await service.taobao_browser.start(), "taobao_h5_only": settings.taobao_h5_only}
+ 
+ 
+ @mcp.tool()
+@@ -189,11 +208,7 @@
+ @mcp.tool()
+ async def browser_close() -> dict[str, Any]:
+     """关闭浏览器；持久化登录资料仍保留在本地独立目录。"""
+-    results = {
+-        "jd": await service.jd_browser.close(),
+-        "taobao": await service.taobao_browser.close(),
+-    }
+-    return {"success": True, "results": results}
++    return {"success": True, "results": await _close_browsers()}
+ 
+ 
+ def main() -> None:

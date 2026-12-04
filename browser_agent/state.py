@@ -48,3 +48,16 @@ def initial_state(task: str, history: list[ConversationTurn] | None = None) -> B
         "task_type": "", "browser_content": "", "browser_path": "", "browser_actions": [],
         "extracted_items": [], "comparison_result": "", "final_answer": "", "status": "planning",
     }
+
+
+def retry_state(previous: BrowserState, history: list[ConversationTurn]) -> BrowserState:
+    state = initial_state(previous["task"], history)
+    return {
+        **state,
+        "status": "browsing", "task_type": previous.get("task_type", ""),
+        "browser_url": previous.get("browser_url", ""), "browser_goal": previous.get("browser_goal", ""),
+        "resolved_task": previous.get("resolved_task", previous["task"]),
+        "min_price": previous.get("min_price"), "max_price": previous.get("max_price"),
+        "max_price_inclusive": previous.get("max_price_inclusive", True),
+        "price_order": previous.get("price_order"),
+    }

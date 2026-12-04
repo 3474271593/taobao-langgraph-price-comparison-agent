@@ -2,6 +2,7 @@
 import asyncio
 import sys
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from rich.console import Console
 from rich.markdown import Markdown
@@ -12,9 +13,9 @@ from browser_agent import APP_NAME
 from browser_agent.graph import build_graph
 from browser_agent.browser.cascade import BrowserCascade
 from browser_agent.browser.mcp_stdio import ShoppingMcpClient
-from browser_agent.browser.taobao_mcp import TaobaoMcpBackend
+from browser_agent.browser.taobao_mcp import TaobaoMcpBackend, is_window_closed
 from browser_agent.siliconflow import model_name
-from browser_agent.state import ConversationTurn, initial_state
+from browser_agent.state import BrowserState, ConversationTurn, initial_state, retry_state
 
 console = Console()
 
@@ -65,23 +66,36 @@ def _print_update(node_name: str, update: dict) -> None:
 
 async def run_agent(
     task: str, *, graph=None, history: list[ConversationTurn] | None = None,
+    state: BrowserState | None = None, remember_plan: Callable[[dict], None] | None = None,
 ) -> ConversationTurn:
+    if graph is None:
+        client, _, session_graph = _cli_session()
+        try:
+            return await run_agent(task, graph=session_graph, history=history, state=state, remember_plan=remember_plan)
+        finally:
+            await client.close()
     console.print(Panel(f"[bold]{task}[/bold]", title=APP_NAME, title_align="left", expand=False))
     console.print()
 
-    if graph is None:
-        graph = build_graph()
     final_answer: str = ""
-    source_url = ""
-    resolved_task = task
+    source_url = state.get("browser_url", "") if state else ""
+    resolved_task = state.get("resolved_task", task) if state else task
+    offers = None
 
     # 流式接收节点更新，保存最近一次非空的最终答案。
-    async for chunk in graph.astream(initial_state(task, history), stream_mode="updates"):
+    async for chunk in graph.astream(state or initial_state(task, history), stream_mode="updates"):
         for node_name, update in chunk.items():
             _print_update(node_name, update)
-            if node_name == "planner":
-                source_url = update.get("browser_url", "")
+            if not update:
+                continue
+            if node_name == "planner" and update:
                 resolved_task = update.get("resolved_task", task)
+                if remember_plan is not None:
+                    remember_plan(update)
+            if "browser_url" in update:
+                source_url = update["browser_url"]
+            if "taobao_offers" in update:
+                offers = update["taobao_offers"]
             if "final_answer" in update and update["final_answer"]:
                 final_answer = update["final_answer"]
 
@@ -99,32 +113,57 @@ async def run_agent(
         console.print(Markdown(str(final_answer)))
     else:
         console.print("[red]Agent finished but produced no output.[/red]")
-    return {"task": task, "resolved_task": resolved_task, "answer": str(final_answer), "url": source_url}
+    turn: ConversationTurn = {"task": task, "resolved_task": resolved_task, "answer": str(final_answer), "url": source_url}
+    if offers is not None:
+        turn["taobao_offers"] = offers
+    return turn
 
 
-def run_interactive(*, login_first: bool = True, use_taobao_mcp: bool = False) -> None:
-    source = "JD-Taobao-MCP" if use_taobao_mcp else "Playwright"
-    console.print(f"[bold cyan]{APP_NAME}[/bold cyan] · {source}")
-    console.print(
-        f"LLM: SiliconFlow / {model_name() or '未配置'}   Vision: llava:7b (Ollama)\n"
-        "可以连续提问，输入 exit 退出。",
-        style="dim",
-        markup=False,
-    )
-    cascade = BrowserCascade(reuse_taobao_session=True)
-    client = None
-    backend = None
-    if use_taobao_mcp:
-        project = Path(__file__).resolve().parent
-        client = ShoppingMcpClient.for_project(project)
-        backend = TaobaoMcpBackend(client.call)
-    graph = build_graph(cascade, taobao_mcp=backend) if backend is not None else build_graph(cascade)
+class TerminalTaobaoBackend(TaobaoMcpBackend):
+    async def prepare_login(self, notify, *, timeout=120):
+        note = await super().prepare_login(notify, timeout=timeout)
+        self.ready = note is None
+        return note
+
+    async def browse(self, state: BrowserState) -> dict:
+        try:
+            if not self.ready:
+                status = await self.login_status(reopen=True)
+                if status != "ready":
+                    return self.wait_for_user(status)
+                self.ready = True
+            return await super().browse(state)
+        except RuntimeError as exc:
+            if is_window_closed(exc):
+                self.ready = False
+                return self.wait_for_user("window_closed")
+            raise
+
+
+def _cli_session():
+    client = ShoppingMcpClient.for_project(Path(__file__).resolve().parent)
+    backend = TerminalTaobaoBackend(client.call, connection_id=lambda: client.connection_id)
+    return client, backend, build_graph(BrowserCascade(), taobao_mcp=backend)
+
+
+def run_interactive(*, login_first: bool = True, task: str | None = None) -> None:
+    if task is None:
+        console.print(f"[bold cyan]{APP_NAME}[/bold cyan] · JD-Taobao-MCP / H5")
+        console.print(
+            f"LLM: SiliconFlow / {model_name() or '未配置'}   Vision: llava:7b (Ollama)\n"
+            "可以连续提问，输入 exit 退出。",
+            style="dim", markup=False,
+        )
+    client, backend, graph = _cli_session()
     history: deque[ConversationTurn] = deque(maxlen=4)
+    pending: ConversationTurn | None = None
+    queued_task = task
+    planned: dict = {}
 
-    # 同一个事件循环让 Playwright 连接在各轮之间保持可用。
+    # 同一个事件循环复用 MCP 子进程，直至终端会话关闭。
     with asyncio.Runner() as runner:
         try:
-            if backend is not None:
+            if login_first:
                 try:
                     login_note = runner.run(backend.prepare_login(lambda message: console.print(message, markup=False)))
                 except Exception as exc:
@@ -133,28 +172,65 @@ def run_interactive(*, login_first: bool = True, use_taobao_mcp: bool = False) -
                 if login_note:
                     console.print(login_note, markup=False)
                     raise SystemExit(1)
-            elif login_first:
-                login_note = runner.run(cascade.prepare_taobao_login())
-                if login_note:
-                    console.print(login_note, markup=False)
-                    raise SystemExit(1)
             while True:
                 try:
-                    task = console.input("[bold]Task:[/bold] ").strip()
+                    if queued_task is not None:
+                        command, queued_task = queued_task, None
+                    else:
+                        command = console.input("[bold]Task:[/bold] ").strip()
                 except EOFError:
                     return
-                if task.casefold() in {"exit", "quit", "/exit", "/quit"}:
+                action = command.casefold()
+                if action in {"exit", "quit", "/exit", "/quit"}:
                     return
-                if not task:
+                if not command:
                     continue
                 try:
-                    if task.casefold() == "/resume" and backend is not None:
-                        console.print(Markdown(runner.run(backend.resume())))
+                    if action == "/cancel":
+                        backend.cancel_pause()
+                        pending = None
+                        console.print("已取消待恢复的淘宝查询。")
+                        if task is not None:
+                            return
                         continue
-                    turn = runner.run(run_agent(task, graph=graph, history=list(history)))
+                    if action in {"/resume", "/reopen"}:
+                        if pending is None:
+                            console.print("当前没有暂停的淘宝操作。")
+                            continue
+                        status = runner.run(backend.login_status(reopen=action == "/reopen"))
+                        if status != "ready":
+                            console.print("请确认淘宝窗口已经打开并完成登录或验证，再输入 /resume。")
+                            continue
+                        backend.ready = True
+                        resumes_detail = backend.has_pending_detail
+                        answer = runner.run(backend.resume_after_login())
+                        if backend.paused:
+                            console.print(Markdown(answer))
+                            continue
+                        if resumes_detail:
+                            turn = {**pending, "answer": answer}
+                            if "taobao_offers" in turn:
+                                turn["taobao_offers"] = backend.current_offers()
+                            console.print(Markdown(answer))
+                        else:
+                            state = retry_state({**planned, "task": pending["task"]}, list(history))
+                            turn = runner.run(run_agent(pending["task"], graph=graph, state=state))
+                    elif pending is not None:
+                        console.print("请先处理待恢复的淘宝查询。可输入 /resume、/reopen 或 /cancel。")
+                        continue
+                    else:
+                        planned.clear()
+                        turn = runner.run(run_agent(command, graph=graph, history=list(history), remember_plan=planned.update))
                 except Exception as exc:
                     console.print(f"本轮执行失败（{type(exc).__name__}）：{exc}", markup=False)
+                    if task is not None and pending is None:
+                        return
                     continue
+                if backend.paused:
+                    pending = turn
+                    console.print("请在淘宝窗口手动完成登录或验证。输入 /resume 继续、/reopen 重开或 /cancel 取消。")
+                    continue
+                pending = None
                 if turn["answer"]:
                     history.append({
                         **turn,
@@ -162,25 +238,24 @@ def run_interactive(*, login_first: bool = True, use_taobao_mcp: bool = False) -
                         "resolved_task": turn.get("resolved_task", turn["task"])[:800],
                         "answer": turn["answer"][:2400],
                     })
+                if task is not None:
+                    return
         except KeyboardInterrupt:
             console.print("\n已结束对话。")
             raise SystemExit(130) from None
         finally:
-            if client is not None:
-                runner.run(client.close())
-            runner.run(cascade.close())
+            runner.run(client.close())
 
 
 def main() -> None:
-    if sys.argv[1:] in (["--web"], ["--web", "--taobao-mcp"]):
+    arguments = [arg for arg in sys.argv[1:] if arg != "--taobao-mcp"]
+    if arguments == ["--web"]:
         from web_server import serve
-        serve(use_taobao_mcp="--taobao-mcp" in sys.argv)
-    elif sys.argv[1:] == ["--chat"]:
+        serve()
+    elif arguments == ["--chat"]:
         run_interactive(login_first=False)
-    elif sys.argv[1:] == ["--taobao-mcp"]:
-        run_interactive(use_taobao_mcp=True)
-    elif len(sys.argv) > 1:
-        asyncio.run(run_agent(" ".join(sys.argv[1:])))
+    elif arguments:
+        run_interactive(login_first=False, task=" ".join(arguments))
     else:
         run_interactive()
 

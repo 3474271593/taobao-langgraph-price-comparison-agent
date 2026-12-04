@@ -27,6 +27,13 @@ env/
 playwright-report/
 test-results/
 
+# 本地测试源码和复审记录
+test_*.py
+*_test.py
+conftest.py
+tests/
+/docs/refactor-report.md
+
 # 淘宝搜索的本地登录会话
 /.browser-profile/
 

@@ -5,10 +5,10 @@ from uuid import UUID
 
 from markdown_it import MarkdownIt
 
-from browser_agent.browser.taobao_mcp import TaobaoMcpBackend
+from browser_agent.browser.taobao_mcp import TaobaoMcpBackend, is_window_closed
 from browser_agent.browser.taobao_offers import TaobaoOffer, comparison_group
 from browser_agent.graph import build_graph
-from browser_agent.state import initial_state
+from browser_agent.state import BrowserState, initial_state, retry_state
 
 MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
 MESSAGES = {
@@ -18,34 +18,33 @@ MESSAGES = {
     "taobao_busy": "另一条会话正在等待淘宝操作，请先继续或取消该任务。",
     "not_pending": "当前会话没有待恢复的淘宝任务。",
 }
-_CLOSED = ("target page, context or browser has been closed", "connection closed",
-           "browser has been closed", "淘宝 mcp 连接已经关闭")
 
 
 class TaobaoWait(Exception):
-    pass
+    def __init__(self, status: str, state: BrowserState):
+        super().__init__(status)
+        self.state = state
 
 
 class WebTaobaoBackend(TaobaoMcpBackend):
-    def __init__(self, call, browser_busy):
-        super().__init__(call)
+    def __init__(self, call, browser_busy, *, connection_id):
+        super().__init__(call, connection_id=connection_id)
         self.browser_busy = browser_busy
-        self.ready = False
 
     async def browse(self, state):
         if self.browser_busy():
-            raise TaobaoWait("taobao_busy")
+            raise TaobaoWait("taobao_busy", state)
         try:
             if not self.ready:
                 status = await self.login_status(reopen=True)
                 if status != "ready":
-                    raise TaobaoWait(status)
+                    raise TaobaoWait(status, state)
                 self.ready = True
             return await super().browse(state)
         except RuntimeError as exc:
-            if any(reason in str(exc).lower() for reason in _CLOSED):
+            if is_window_closed(exc):
                 self.ready = False
-                raise TaobaoWait("window_closed") from exc
+                raise TaobaoWait("window_closed", state) from exc
             raise
 
 
@@ -61,7 +60,7 @@ class Pending:
     question: str
     status: str
     partial: dict = field(default_factory=dict)
-    reopened: bool = False
+    state: BrowserState | None = None
 
 
 class WebAgent:
@@ -78,6 +77,7 @@ class WebAgent:
             if self.client is not None:
                 backend = WebTaobaoBackend(
                     self.client.call, lambda: self.pending is not None and self.pending.owner != conversation_id,
+                    connection_id=lambda: self.client.connection_id,
                 )
             self.conversations[conversation_id] = Conversation(backend)
         return self.conversations[conversation_id]
@@ -89,11 +89,12 @@ class WebAgent:
                 self.active = (self.active[0], result["status"])
         return result
 
-    async def chat(self, conversation_id, question):
+    async def chat(self, conversation_id, question, *, previous=None):
         if self.pending and self.pending.owner == conversation_id:
             return self.pending_reply(self.pending)
         conversation = self.conversation(conversation_id)
-        state = initial_state(question, list(conversation.history))
+        history = list(conversation.history)
+        state = initial_state(question, history) if previous is None else retry_state(previous, history)
         self.active = (conversation_id, "planning")
         try:
             result = await self.run_graph(state, conversation.backend)
@@ -101,12 +102,15 @@ class WebAgent:
             status = str(exc)
             if status == "taobao_busy":
                 return {"status": status, "message": MESSAGES[status]}
-            self.pending = Pending(conversation_id, question, status)
+            self.pending = Pending(conversation_id, question, status, state=exc.state)
             return self.pending_reply(self.pending)
         finally:
             self.active = None
         if conversation.backend and conversation.backend.paused:
-            self.pending = Pending(conversation_id, question, "verification_required", self.payload(result))
+            conversation.backend.ready = False
+            self.pending = Pending(
+                conversation_id, question, conversation.backend.pause_reason, self.payload(result), state=result,
+            )
             return self.pending_reply(self.pending)
         status = "failed" if result.get("error_code") or result.get("browser_path") == "blocked" else "complete"
         return self.finish(conversation, question, result, status)
@@ -124,30 +128,31 @@ class WebAgent:
             return {**pending.partial, "status": "cancelled", "message": "已取消本轮淘宝查询。"}
         try:
             status = await backend.login_status(reopen=action == "reopen")
-            pending.reopened |= action == "reopen"
             if status != "ready":
                 pending.status = status
                 return self.pending_reply(pending)
             backend.ready = True
             if backend.paused:
-                resumes_detail = backend.has_pending_offer
-                answer = await backend.resume_after_login(reopened=pending.reopened)
+                resumes_detail = backend.has_pending_detail
+                answer = await backend.resume_after_login()
                 if backend.paused:
-                    pending.status = "verification_required"
+                    pending.status = backend.pause_reason
                     return {**self.pending_reply(pending), "message": answer}
                 if resumes_detail:
                     self.pending = None
-                    detail = self.finish(conversation, pending.question, {"final_answer": answer})
-                    return {**detail, "items": pending.partial.get("items", []),
-                            "url": pending.partial.get("url", "")}
+                    result = {**(pending.state or {}), "final_answer": answer}
+                    if "taobao_offers" in result:
+                        offers = backend.current_offers()
+                        result.update(taobao_offers=offers, extracted_items=offers)
+                    return self.finish(conversation, pending.question, result)
         except RuntimeError as exc:
-            if any(reason in str(exc).lower() for reason in _CLOSED):
+            if is_window_closed(exc):
                 pending.status = "window_closed"
                 return self.pending_reply(pending)
             raise
         self.pending = None
         try:
-            reply = await self.chat(conversation_id, pending.question)
+            reply = await self.chat(conversation_id, pending.question, previous=pending.state)
         except Exception:
             self.pending = pending
             raise
